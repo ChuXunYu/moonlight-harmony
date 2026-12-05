@@ -153,6 +153,10 @@ export class GamepadManager implements UsbDriverListener {
   /** GCK 轴事件合并：Android 一次 MotionEvent 含所有轴只发 1 包，我们按轴类型多次回调会发 N 包，此处合并为每 tick 每 slot 只通知一次 */
   private gcAxisFlushPending = new Set<number>();
   private gcAxisFlushTimerId: number = -1;
+  /** C4: GCK Native 直通会话激活状态及已发送 arrival 的槽位 */
+  private directSessionActive: boolean = false;
+  private directGyroAssist: boolean = false;
+  private directReadySlots = new Set<number>();
   
   // ==================== 长按 Start → 返回菜单 ====================
   /** Start 按键按下的时间戳 (ms)，0 表示未按下 */
@@ -332,6 +336,7 @@ export class GamepadManager implements UsbDriverListener {
         gcButtonMap.delete(2313);
         break;
     }
+    this.syncDirectButton2313Flag();
   }
 
   /**
@@ -449,10 +454,13 @@ export class GamepadManager implements UsbDriverListener {
       // 清理 GC Kit 相关状态
       // 先通知所有 GC Kit 设备断开，并释放槽位
       this.gcDeviceIdToSlot.forEach((slot, deviceId) => {
-        this.notifyGamepadDisconnectedByKey(`gc_${deviceId}`, slot);
+        gameControllerService.unbindDirectDevice(deviceId);
         // 释放 slotOccupied，防止后续 USB 设备无法分配到该槽位
         this.slotOccupied[slot] = false;
+        this.notifyDirectSlotReady(slot, false, this.computeOccupiedMask());
+        this.notifyGamepadDisconnectedByKey(`gc_${deviceId}`, slot);
       });
+      this.setDirectSessionActive(false);
       this.gcDeviceIdToSlot.clear();
       this.gcDeviceStates.clear();
       this.gcDpadAxisActive.clear();
@@ -524,11 +532,79 @@ export class GamepadManager implements UsbDriverListener {
   /** 切换鼠标模拟模式 */
   toggleMouseEmulation(): void {
     this.mouseEmulationService.toggle();
+    gameControllerService.setDirectMouseEmulation(this.mouseEmulationService.isActive());
   }
 
   /** 当前是否处于鼠标模拟模式 */
   isMouseEmulationActive(): boolean {
     return this.mouseEmulationService.isActive();
+  }
+
+  private computeOccupiedMask(): number {
+    let mask = 0;
+    for (let i = 0; i < this.slotOccupied.length; i++) {
+      if (this.slotOccupied[i]) {
+        mask |= (1 << i);
+      }
+    }
+    return mask;
+  }
+
+  private syncDirectButton2313Flag(): void {
+    let flag = 0;
+    if (this.gcButton2313Action === 'guide') {
+      flag = MoonlightButton.SPECIAL;
+    } else if (this.gcButton2313Action === 'select') {
+      flag = MoonlightButton.BACK;
+    }
+    gameControllerService.setDirectButton2313Flag(flag);
+  }
+
+  /** 设置 C4 GCK Native 直通会话状态 */
+  setDirectSessionActive(active: boolean): void {
+    this.directSessionActive = active;
+    if (!active) {
+      this.directReadySlots.clear();
+    } else {
+      gameControllerService.setDirectDeadzone(this.stickDeadzone, GamepadManager.TRIGGER_DEADZONE);
+      this.syncDirectButton2313Flag();
+      gameControllerService.setDirectMouseEmulation(this.mouseEmulationService.isActive());
+      gameControllerService.setDirectGyroAssist(this.directGyroAssist);
+      this.gcDeviceIdToSlot.forEach((slot: number, deviceId: string) => {
+        gameControllerService.bindDirectDevice(deviceId, slot);
+      });
+    }
+    gameControllerService.setDirectSessionActive(active);
+  }
+
+  /** 同步 GyroAssist 开关：启用时回落到 JS 路径以保证 LT/RT 激活与 120Hz 右摇杆融合 */
+  setDirectGyroAssist(enabled: boolean): void {
+    this.directGyroAssist = enabled;
+    gameControllerService.setDirectGyroAssist(enabled);
+  }
+
+  /** 同步物理手柄槽位 arrival 就绪状态及 activeMask 到 C4 Native 直通提交层 */
+  notifyDirectSlotReady(slot: number, ready: boolean, activeMask: number): void {
+    if (ready) {
+      this.directReadySlots.add(slot);
+      this.gcAxisFlushPending.delete(slot);
+    } else {
+      this.directReadySlots.delete(slot);
+    }
+    gameControllerService.setDirectSlotReady(slot, ready, activeMask);
+  }
+
+  /** 指定槽位当前是否由 GCK Native 直通层提交输入 */
+  isDirectSlotActive(slot: number): boolean {
+    return this.directSessionActive &&
+      !this.mouseEmulationService.isActive() &&
+      !this.directGyroAssist &&
+      this.directReadySlots.has(slot);
+  }
+
+  private isDirectActiveForDevice(deviceId: string): boolean {
+    const slot = this.gcDeviceIdToSlot.get(deviceId);
+    return slot !== undefined && this.isDirectSlotActive(slot);
   }
 
   /**
@@ -1350,6 +1426,7 @@ export class GamepadManager implements UsbDriverListener {
       
       // 清理当前 GCK deviceId 的状态和映射。副本设备共享主设备槽位时，
       // 只移除副本映射；最后一个占用者断开时再释放 slotOccupied。
+      gameControllerService.unbindDirectDevice(deviceId);
       this.gcDeviceStates.delete(deviceId);
       this.gcDeviceInfoCache.delete(deviceId);
       this.gcDpadAxisActive.delete(deviceId);
@@ -1375,6 +1452,7 @@ export class GamepadManager implements UsbDriverListener {
       
       // 释放槽位：此时 deviceId 映射已移除，使用断开前保存的 slot 显式释放。
       this.releaseKnownSlot(deviceId, slot, this.gcDeviceIdToSlot, 'GAMEPAD-GC');
+      this.notifyDirectSlotReady(slot, false, this.computeOccupiedMask());
       this.vibrationService.clearControllerSource(slot);
       // 通知监听器
       this.notifyGamepadDisconnectedByKey(`gc_${deviceId}`, slot);
@@ -1407,6 +1485,7 @@ export class GamepadManager implements UsbDriverListener {
           this.gcDeviceIdToSlot.set(deviceId, existSlot);
           this.gcDeviceStates.set(deviceId, this.gcDeviceStates.get(existingDeviceId) || this.createEmptyState());
           this.gcDeviceInfoCache.set(deviceId, info);
+          gameControllerService.bindDirectDevice(deviceId, existSlot);
           this.refreshUsbControllerMappings();
         }
         return;
@@ -1430,6 +1509,7 @@ export class GamepadManager implements UsbDriverListener {
         this.gcDeviceIdToSlot.set(deviceId, existSlot);
         this.gcDeviceStates.set(deviceId, this.gcDeviceStates.get(existId) || this.createEmptyState());
         this.gcDeviceInfoCache.set(deviceId, info);
+        gameControllerService.bindDirectDevice(deviceId, existSlot);
         this.refreshUsbControllerMappings();
         return;
       }
@@ -1444,6 +1524,7 @@ export class GamepadManager implements UsbDriverListener {
 
     this.gcDeviceInfoCache.set(deviceId, info);
     this.gcDeviceStates.set(deviceId, this.createEmptyState());
+    gameControllerService.bindDirectDevice(deviceId, slot);
     this.refreshUsbControllerMappings();
 
     const ctrlType = MoonlightControllerType.fromDeviceName(info?.name || '');
@@ -1523,6 +1604,19 @@ export class GamepadManager implements UsbDriverListener {
     if (buttonCode === 2312 && this.handleStartLongPress(isPressed)) {
       return;
     }
+
+    // 2313 兼容键自定义动作 (toggle_mouse / toggle_perf / show_menu / none)
+    if (buttonCode === 2313 && this.gcButton2313Action !== 'guide' && this.gcButton2313Action !== 'select') {
+      if (isPressed) {
+        this.handleGCButton2313Action();
+      }
+      return;
+    }
+
+    // C4: Native 直通已接管该设备时，由 C++ 侧直接提交，JS 仅保留 2312 长按及 2313 自定义动作处理
+    if (this.isDirectActiveForDevice(deviceId)) {
+      return;
+    }
     
     // 映射按键码到按钮标志
     const buttonFlag = gcButtonMap.get(buttonCode);
@@ -1548,6 +1642,10 @@ export class GamepadManager implements UsbDriverListener {
    */
   private handleGCAxisEvent(deviceId: string, axisType: number, x: number, y: number): void {
     if (!this.gcDeviceIdToSlot.has(deviceId)) {
+      return;
+    }
+
+    if (this.isDirectActiveForDevice(deviceId)) {
       return;
     }
 
@@ -1630,6 +1728,10 @@ export class GamepadManager implements UsbDriverListener {
       if (!this.gcAxisFlushPending.has(slot) || flushedSlots.has(slot)) {
         return;
       }
+      if (this.isDirectSlotActive(slot)) {
+        flushedSlots.add(slot);
+        return;
+      }
       const state = this.gcDeviceStates.get(deviceId);
       if (state) {
         flushedSlots.add(slot);
@@ -1683,12 +1785,18 @@ export class GamepadManager implements UsbDriverListener {
       if (this.useGameControllerKit) {
         const mappedButton = gcButtonMap.get(2313);
         if (mappedButton !== undefined) {
-          const firstDeviceId = this.gcDeviceStates.keys().next().value as string;
-          if (firstDeviceId) {
-            const state = this.gcDeviceStates.get(firstDeviceId);
+          const activeId = (this.gcDeviceIdToSlot.keys().next().value ||
+            this.gcDeviceStates.keys().next().value) as string;
+          if (activeId) {
+            const slot = this.getSlotForGCDevice(activeId);
+            gameControllerService.setDirectButtonFlagState(slot, mappedButton, isPressed);
+            if (this.isDirectSlotActive(slot)) {
+              return;
+            }
+            const state = this.gcDeviceStates.get(activeId);
             if (state) {
               this.updateButtonState(state, mappedButton, isPressed);
-              this.notifyGCStateChange(this.getSlotForGCDevice(firstDeviceId), state);
+              this.notifyGCStateChange(slot, state);
             }
           }
         }
@@ -2006,6 +2114,11 @@ export class GamepadManager implements UsbDriverListener {
     // 停止鼠标模拟 & 震动
     this.mouseEmulationService.cleanup();
     this.vibrationService.stopAll();
+    this.gcDeviceIdToSlot.forEach((_slot: number, deviceId: string) => {
+      gameControllerService.unbindDirectDevice(deviceId);
+    });
+    this.setDirectSessionActive(false);
+    gameControllerService.setDirectMouseEmulation(false);
 
     // 重置触摸板鼠标状态
     this.touchpadLastX = -1;
@@ -2064,6 +2177,11 @@ export class GamepadManager implements UsbDriverListener {
     // 停止鼠标模拟 & 震动
     this.mouseEmulationService.cleanup();
     this.vibrationService.stopAll();
+    this.gcDeviceIdToSlot.forEach((_slot: number, deviceId: string) => {
+      gameControllerService.unbindDirectDevice(deviceId);
+    });
+    this.setDirectSessionActive(false);
+    gameControllerService.setDirectMouseEmulation(false);
 
     if (this.gcAxisFlushTimerId !== -1) {
       clearTimeout(this.gcAxisFlushTimerId);
@@ -2381,6 +2499,7 @@ export class GamepadManager implements UsbDriverListener {
   private async loadDeadzoneSetting(): Promise<void> {
     const percentage = await PreferencesUtil.get<number>(SettingsKeys.DEADZONE, 7);
     this.stickDeadzone = Math.max(1, percentage) / 100.0;
+    gameControllerService.setDirectDeadzone(this.stickDeadzone, GamepadManager.TRIGGER_DEADZONE);
     Logger.info('GamepadManager', `[GAMEPAD] 摇杆死区: ${percentage}% (radius=${this.stickDeadzone})`);
   }
 

@@ -245,6 +245,17 @@ int GameController_HeartbeatCheck(void);
 // ==================== NAPI 导出函数 ====================
 
 /**
+ * 启用/禁用串流会话原生直发开关
+ */
+void GameController_SetDirectSessionActive(bool active);
+
+/**
+ * 绑定/解绑设备到直发槽位 (0..3)
+ */
+void GameController_BindDirectDevice(const char* deviceId, int32_t slot);
+void GameController_UnbindDirectDevice(const char* deviceId);
+
+/**
  * 初始化 NAPI 模块
  */
 napi_value GameControllerNapi_Init(napi_env env, napi_value exports);

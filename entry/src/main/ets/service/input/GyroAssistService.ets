@@ -29,6 +29,7 @@
  */
 
 import { DeviceSensorService, LI_MOTION_TYPE_GYRO, SensorDataCallback } from './DeviceSensorService';
+import { GamepadManager } from './GamepadManager';
 import { Logger } from '../../common/Logger';
 
 // ==================== 常量 ====================
@@ -154,6 +155,7 @@ export class GyroAssistService {
    * 启用/禁用体感助手
    */
   setEnabled(enabled: boolean): void {
+    GamepadManager.getInstance().setDirectGyroAssist(enabled);
     if (this._enabled === enabled) {
       // 串流页面退出时 dispose() 会停止传感器监听；如果持久化设置仍为开启，
       // 下次进入串流会再次 setEnabled(true)。此时运行态可能是 enabled=true
@@ -458,6 +460,7 @@ export class GyroAssistService {
   dispose(): void {
     this.stopListening();
     this._enabled = false;
+    GamepadManager.getInstance().setDirectGyroAssist(false);
     this.holdActive = false;
     this.gyroStickX = 0;
     this.gyroStickY = 0;

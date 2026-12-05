@@ -18,6 +18,8 @@ constexpr int64_t kNanosecondsPerSecond = 1000000000LL;
 constexpr int64_t kNanosecondsPerMillisecond = 1000000LL;
 constexpr int64_t kNanosecondsPerMicrosecond = 1000LL;
 constexpr int64_t kExtraPresentationLeadNs = 2 * kNanosecondsPerMillisecond;
+constexpr int64_t kMinBaseReserveNs = 4 * kNanosecondsPerMillisecond;
+constexpr int64_t kMaxBaseReserveNs = 8 * kNanosecondsPerMillisecond;
 constexpr int64_t kMinSubmitLeadNs = kNanosecondsPerMillisecond;
 constexpr int64_t kMaxSubmitLeadNs = 2 * kNanosecondsPerMillisecond;
 constexpr double kDefaultFps = 60.0;
@@ -31,7 +33,9 @@ void PtsPresentationScheduler::Configure(double fps) {
     frameIntervalNs_ = static_cast<int64_t>(
         std::llround(static_cast<double>(kNanosecondsPerSecond) / safeFps));
     frameIntervalNs_ = std::max<int64_t>(frameIntervalNs_, kNanosecondsPerMillisecond);
-    initialLeadNs_ = frameIntervalNs_ + kExtraPresentationLeadNs;
+    const int64_t baseReserveNs = std::clamp(
+        frameIntervalNs_ / 2, kMinBaseReserveNs, kMaxBaseReserveNs);
+    initialLeadNs_ = baseReserveNs + kExtraPresentationLeadNs;
     submitLeadNs_ = std::clamp(
         frameIntervalNs_ / 8, kMinSubmitLeadNs, kMaxSubmitLeadNs);
     discontinuityNs_ = std::max<int64_t>(

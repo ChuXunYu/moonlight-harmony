@@ -18,6 +18,7 @@ import {
   isIPv4Address,
   isIPv6Global,
   isLanAddress,
+  isIPv4InCidr,
   isPrivateIPv4,
   isPublicAddress,
   parseAddressAndPort,
@@ -310,6 +311,37 @@ export class NetworkErrorClassifierSelfCheck {
         actual: ConnectionPathService.classify([], false),
         expected: ConnectionPath.UNKNOWN,
         reason: '无法解析时交由调用方保守回退到 WAN 配置'
+      },
+      {
+        name: 'split-tunnel VPN CIDR matches NatLink host',
+        actual: isIPv4InCidr('10.6.22.1', '10.6.22.0', 24) ? ConnectionPath.VPN : ConnectionPath.LAN,
+        expected: ConnectionPath.VPN,
+        reason: '10.6.22.1 命中分流 VPN 路由 10.6.22.0/24 时必须识别为 VPN 路径'
+      },
+      {
+        name: 'non-VPN LAN address does not match NatLink CIDR',
+        actual: isIPv4InCidr('192.168.1.10', '10.6.22.0', 24) ? ConnectionPath.VPN : ConnectionPath.LAN,
+        expected: ConnectionPath.LAN,
+        reason: '普通局域网地址不应误匹配分流 VPN 路由'
+      },
+      {
+        name: 'VPN 0.0.0.0/0 default route does not misclassify LAN IP',
+        actual: ConnectionPathService.matchesVpnProperties(['192.168.1.10'], {
+          interfaceName: 'tun0',
+          domains: '',
+          linkAddresses: [],
+          routes: [{
+            interface: 'tun0',
+            destination: { address: { address: '0.0.0.0', family: 1, port: 0 }, prefixLength: 0 },
+            gateway: { address: '0.0.0.0', family: 1, port: 0 },
+            hasGateway: false,
+            isDefaultRoute: true
+          }],
+          dnses: [],
+          mtu: 1500
+        }) ? ConnectionPath.VPN : ConnectionPath.LAN,
+        expected: ConnectionPath.LAN,
+        reason: '被应用绕过的全路由 VPN 上的 0.0.0.0/0 默认路由不应匹配纯局域网主机'
       }
     ];
     for (const c of cases) {

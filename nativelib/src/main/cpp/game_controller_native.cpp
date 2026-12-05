@@ -18,7 +18,10 @@
 #define LOG_TAG "GameControllerNative"
 #define LOG_DOMAIN 0xFF01
 #include "game_controller_native.h"
+#include "Limelight.h"
 #include <hilog/log.h>
+#include <algorithm>
+#include <cmath>
 #include <string.h>
 #include <stdlib.h>
 #include <mutex>
@@ -392,6 +395,160 @@ static GameControllerAxisCallback g_axisCallback = nullptr;
 static std::map<std::string, GameControllerState> g_deviceStates;
 static std::map<std::string, GameControllerInfo> g_deviceInfos;
 
+// 原生直发状态 (绕开 C++ <-> ArkTS 往返，直接提交到 LiSendMultiControllerEvent)
+struct DirectSlotState {
+    uint32_t buttons = 0;
+    uint8_t leftTrigger = 0;
+    uint8_t rightTrigger = 0;
+    int16_t leftStickX = 0;
+    int16_t leftStickY = 0;
+    int16_t rightStickX = 0;
+    int16_t rightStickY = 0;
+    bool dpadAxisActive = false;
+};
+
+struct DirectOverlayState {
+    uint32_t buttons = 0;
+    uint8_t leftTrigger = 0;
+    uint8_t rightTrigger = 0;
+    int16_t leftStickX = 0;
+    int16_t leftStickY = 0;
+    int16_t rightStickX = 0;
+    int16_t rightStickY = 0;
+};
+
+static constexpr int kMaxDirectSlots = 4;
+static std::mutex g_directMutex;
+static std::mutex g_directSendMutex;
+static bool g_directSessionActive = false;
+static bool g_directMouseEmulation = false;
+static bool g_directGyroAssist = false;
+static int16_t g_directActiveMask = 0;
+static uint8_t g_directSlotReadyMask = 0;
+static double g_directStickDeadzone = 0.07;
+static double g_directTriggerDeadzone = 0.13;
+static uint32_t g_directButton2313Flag = GC_BTN_HOME; // 默认 'guide'
+static std::map<std::string, int32_t> g_directDeviceToSlot;
+static DirectSlotState g_directSlots[kMaxDirectSlots];
+static DirectOverlayState g_directSlot0Overlay;
+static uint64_t g_directSlotSeq[kMaxDirectSlots] = {};
+static uint64_t g_directSentSeq[kMaxDirectSlots] = {};
+
+static int16_t ClampStickValue(double v) {
+    if (!std::isfinite(v)) return 0;
+    int32_t rounded = static_cast<int32_t>(std::floor(v));
+    if (rounded > 32767) return 32767;
+    if (rounded < -32767) return -32767;
+    return static_cast<int16_t>(rounded);
+}
+
+static uint8_t ClampTriggerValue(double v, double deadzone) {
+    if (!std::isfinite(v)) return 0;
+    double scaled = (v <= deadzone) ? 0.0 : v;
+    int32_t val = static_cast<int32_t>(std::floor(scaled * 255.0));
+    if (val > 255) return 255;
+    if (val < 0) return 0;
+    return static_cast<uint8_t>(val);
+}
+
+static void ApplyRadialStickDeadzone(double x, double y, double deadzone, double& outX, double& outY) {
+    if (!std::isfinite(x) || !std::isfinite(y)) {
+        outX = 0.0;
+        outY = 0.0;
+        return;
+    }
+    double mag = std::sqrt(x * x + y * y);
+    if (mag <= deadzone) {
+        outX = 0.0;
+        outY = 0.0;
+        return;
+    }
+    outX = x;
+    outY = y;
+}
+
+static uint32_t MapGCButtonFlag(int32_t buttonCode, uint32_t button2313Flag) {
+    switch (buttonCode) {
+        case GC_KEYCODE_BUTTON_A: return GC_BTN_A;
+        case GC_KEYCODE_BUTTON_B: return GC_BTN_B;
+        case GC_KEYCODE_BUTTON_C: return GC_BTN_BACK;
+        case GC_KEYCODE_BUTTON_X: return GC_BTN_X;
+        case GC_KEYCODE_BUTTON_Y: return GC_BTN_Y;
+        case GC_KEYCODE_LEFT_SHOULDER: return GC_BTN_LB;
+        case GC_KEYCODE_RIGHT_SHOULDER: return GC_BTN_RB;
+        case GC_KEYCODE_LEFT_THUMBSTICK: return GC_BTN_LS_CLK;
+        case GC_KEYCODE_RIGHT_THUMBSTICK: return GC_BTN_RS_CLK;
+        case GC_KEYCODE_BUTTON_HOME: return GC_BTN_BACK;
+        case GC_KEYCODE_BUTTON_MENU: return GC_BTN_START;
+        case 2313: return button2313Flag;
+        case GC_KEYCODE_DPAD_UP: return GC_BTN_UP;
+        case GC_KEYCODE_DPAD_DOWN: return GC_BTN_DOWN;
+        case GC_KEYCODE_DPAD_LEFT: return GC_BTN_LEFT;
+        case GC_KEYCODE_DPAD_RIGHT: return GC_BTN_RIGHT;
+        default: return 0;
+    }
+}
+
+static void ResetDirectStateLocked(bool clearBindings) {
+    g_directSlotReadyMask = 0;
+    g_directActiveMask = 0;
+    g_directSlot0Overlay = DirectOverlayState{};
+    for (int i = 0; i < kMaxDirectSlots; ++i) {
+        g_directSlots[i] = DirectSlotState{};
+    }
+    if (clearBindings) {
+        g_directDeviceToSlot.clear();
+    }
+}
+
+static bool IsDirectSlotActiveLocked(int32_t slot) {
+    return g_directSessionActive && !g_directMouseEmulation && !g_directGyroAssist &&
+           slot >= 0 && slot < kMaxDirectSlots && ((g_directSlotReadyMask & (1 << slot)) != 0);
+}
+
+static void CaptureDirectSnapshotLocked(
+    int32_t slot, int16_t& outMask, DirectSlotState& outState,
+    DirectOverlayState& outOverlay, uint64_t& outSeq) {
+    outMask = g_directActiveMask;
+    outState = g_directSlots[slot];
+    outOverlay = g_directSlot0Overlay;
+    outSeq = ++g_directSlotSeq[slot];
+}
+
+static void SnapshotAndMaybeSendDirect(
+    int32_t slot, bool shouldSend, int16_t activeMask,
+    const DirectSlotState& state, const DirectOverlayState& overlay, uint64_t seq) {
+    if (!shouldSend || slot < 0 || slot >= kMaxDirectSlots) {
+        return;
+    }
+    std::lock_guard<std::mutex> slock(g_directSendMutex);
+    if (seq <= g_directSentSeq[slot]) {
+        return;
+    }
+    g_directSentSeq[slot] = seq;
+    uint32_t buttons = state.buttons;
+    uint8_t lt = state.leftTrigger;
+    uint8_t rt = state.rightTrigger;
+    int16_t lx = state.leftStickX;
+    int16_t ly = state.leftStickY;
+    int16_t rx = state.rightStickX;
+    int16_t ry = state.rightStickY;
+    if (slot == 0) {
+        buttons |= overlay.buttons;
+        lt = std::max(lt, overlay.leftTrigger);
+        rt = std::max(rt, overlay.rightTrigger);
+        if (overlay.leftStickX != 0) lx = overlay.leftStickX;
+        if (overlay.leftStickY != 0) ly = overlay.leftStickY;
+        if (overlay.rightStickX != 0) rx = overlay.rightStickX;
+        if (overlay.rightStickY != 0) ry = overlay.rightStickY;
+    }
+    LiSendMultiControllerEvent(
+        static_cast<short>(slot),
+        static_cast<short>(activeMask),
+        static_cast<int>(buttons),
+        lt, rt, lx, ly, rx, ry);
+}
+
 // NAPI 环境和回调引用 (用于异步通知 JS 层)
 static napi_env g_napiEnv = nullptr;
 static napi_ref g_jsDeviceCallbackRef = nullptr;
@@ -554,7 +711,54 @@ static void OnButtonEvent(const struct GamePad_ButtonEvent* buttonEvent, const c
     if (g_buttonCallback) {
         g_buttonCallback(deviceId, buttonCode, isPressed);
     }
-    
+
+    // 原生直发快路径
+    bool handledByDirect = false;
+    bool notifyJsForStartOnly = false;
+    int32_t directSlot = -1;
+    bool directShouldSend = false;
+    int16_t directMask = 0;
+    DirectSlotState directSnapshot;
+    DirectOverlayState overlaySnapshot;
+    uint64_t directSeq = 0;
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        auto it = g_directDeviceToSlot.find(deviceId ? deviceId : "");
+        if (it != g_directDeviceToSlot.end() && it->second >= 0 && it->second < kMaxDirectSlots) {
+            directSlot = it->second;
+            DirectSlotState& slotState = g_directSlots[directSlot];
+            const uint32_t flag = MapGCButtonFlag(buttonCode, g_directButton2313Flag);
+            const uint32_t dpadMask = GC_BTN_UP | GC_BTN_DOWN | GC_BTN_LEFT | GC_BTN_RIGHT;
+            const bool activeNow = IsDirectSlotActiveLocked(directSlot);
+            if (flag != 0) {
+                if ((flag & dpadMask) != 0 && slotState.dpadAxisActive) {
+                    if (activeNow) {
+                        handledByDirect = true;
+                    }
+                } else {
+                    if (isPressed) {
+                        slotState.buttons |= flag;
+                    } else {
+                        slotState.buttons &= ~flag;
+                    }
+                    if (activeNow) {
+                        directShouldSend = true;
+                        CaptureDirectSnapshotLocked(directSlot, directMask, directSnapshot, overlaySnapshot, directSeq);
+                        if (buttonCode == GC_KEYCODE_BUTTON_MENU) {
+                            notifyJsForStartOnly = true;
+                        }
+                        handledByDirect = true;
+                    }
+                }
+            }
+        }
+    }
+    SnapshotAndMaybeSendDirect(directSlot, directShouldSend, directMask, directSnapshot, overlaySnapshot, directSeq);
+    if (handledByDirect && !notifyJsForStartOnly) {
+        if (deviceId) free(deviceId);
+        return;
+    }
+
     // 通知 JS 层
     if (g_tsfnButton) {
         struct ButtonEventData {
@@ -651,9 +855,36 @@ static void OnLeftThumbstickAxis(const struct GamePad_AxisEvent* axisEvent) {
             it->second.leftStickY = (int16_t)(yValue * 32767);
         }
     }
-    
-    NotifyAxisEvent(deviceId, GC_AXIS_LEFT_THUMBSTICK, xValue, yValue);
-    
+
+    bool directHandled = false;
+    int32_t directSlot = -1;
+    bool directShouldSend = false;
+    int16_t directMask = 0;
+    DirectSlotState directSnapshot;
+    DirectOverlayState overlaySnapshot;
+    uint64_t directSeq = 0;
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        auto it = g_directDeviceToSlot.find(deviceId ? deviceId : "");
+        if (it != g_directDeviceToSlot.end() && it->second >= 0 && it->second < kMaxDirectSlots) {
+            directSlot = it->second;
+            DirectSlotState& slotState = g_directSlots[directSlot];
+            double dzX = 0.0, dzY = 0.0;
+            ApplyRadialStickDeadzone(xValue, yValue, g_directStickDeadzone, dzX, dzY);
+            slotState.leftStickX = ClampStickValue(dzX * 32767.0);
+            slotState.leftStickY = ClampStickValue(-dzY * 32767.0);
+            if (IsDirectSlotActiveLocked(directSlot)) {
+                directShouldSend = true;
+                directHandled = true;
+                CaptureDirectSnapshotLocked(directSlot, directMask, directSnapshot, overlaySnapshot, directSeq);
+            }
+        }
+    }
+    SnapshotAndMaybeSendDirect(directSlot, directShouldSend, directMask, directSnapshot, overlaySnapshot, directSeq);
+    if (!directHandled) {
+        NotifyAxisEvent(deviceId, GC_AXIS_LEFT_THUMBSTICK, xValue, yValue);
+    }
+
     if (deviceId) free(deviceId);
 }
 
@@ -681,9 +912,36 @@ static void OnRightThumbstickAxis(const struct GamePad_AxisEvent* axisEvent) {
             it->second.rightStickY = (int16_t)(rzValue * 32767);
         }
     }
-    
-    NotifyAxisEvent(deviceId, GC_AXIS_RIGHT_THUMBSTICK, zValue, rzValue);
-    
+
+    bool directHandled = false;
+    int32_t directSlot = -1;
+    bool directShouldSend = false;
+    int16_t directMask = 0;
+    DirectSlotState directSnapshot;
+    DirectOverlayState overlaySnapshot;
+    uint64_t directSeq = 0;
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        auto it = g_directDeviceToSlot.find(deviceId ? deviceId : "");
+        if (it != g_directDeviceToSlot.end() && it->second >= 0 && it->second < kMaxDirectSlots) {
+            directSlot = it->second;
+            DirectSlotState& slotState = g_directSlots[directSlot];
+            double dzX = 0.0, dzY = 0.0;
+            ApplyRadialStickDeadzone(zValue, rzValue, g_directStickDeadzone, dzX, dzY);
+            slotState.rightStickX = ClampStickValue(dzX * 32767.0);
+            slotState.rightStickY = ClampStickValue(-dzY * 32767.0);
+            if (IsDirectSlotActiveLocked(directSlot)) {
+                directShouldSend = true;
+                directHandled = true;
+                CaptureDirectSnapshotLocked(directSlot, directMask, directSnapshot, overlaySnapshot, directSeq);
+            }
+        }
+    }
+    SnapshotAndMaybeSendDirect(directSlot, directShouldSend, directMask, directSnapshot, overlaySnapshot, directSeq);
+    if (!directHandled) {
+        NotifyAxisEvent(deviceId, GC_AXIS_RIGHT_THUMBSTICK, zValue, rzValue);
+    }
+
     if (deviceId) free(deviceId);
 }
 
@@ -718,9 +976,38 @@ static void OnDpadAxis(const struct GamePad_AxisEvent* axisEvent) {
             if (hatY > 0.5) it->second.buttons |= GC_BTN_DOWN;
         }
     }
-    
-    NotifyAxisEvent(deviceId, GC_AXIS_DPAD, hatX, hatY);
-    
+
+    bool directHandled = false;
+    int32_t directSlot = -1;
+    bool directShouldSend = false;
+    int16_t directMask = 0;
+    DirectSlotState directSnapshot;
+    DirectOverlayState overlaySnapshot;
+    uint64_t directSeq = 0;
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        auto it = g_directDeviceToSlot.find(deviceId ? deviceId : "");
+        if (it != g_directDeviceToSlot.end() && it->second >= 0 && it->second < kMaxDirectSlots) {
+            directSlot = it->second;
+            DirectSlotState& slotState = g_directSlots[directSlot];
+            slotState.dpadAxisActive = true;
+            slotState.buttons &= ~(GC_BTN_UP | GC_BTN_DOWN | GC_BTN_LEFT | GC_BTN_RIGHT);
+            if (hatX < -0.5) slotState.buttons |= GC_BTN_LEFT;
+            if (hatX > 0.5) slotState.buttons |= GC_BTN_RIGHT;
+            if (hatY < -0.5) slotState.buttons |= GC_BTN_UP;
+            if (hatY > 0.5) slotState.buttons |= GC_BTN_DOWN;
+            if (IsDirectSlotActiveLocked(directSlot)) {
+                directShouldSend = true;
+                directHandled = true;
+                CaptureDirectSnapshotLocked(directSlot, directMask, directSnapshot, overlaySnapshot, directSeq);
+            }
+        }
+    }
+    SnapshotAndMaybeSendDirect(directSlot, directShouldSend, directMask, directSnapshot, overlaySnapshot, directSeq);
+    if (!directHandled) {
+        NotifyAxisEvent(deviceId, GC_AXIS_DPAD, hatX, hatY);
+    }
+
     if (deviceId) free(deviceId);
 }
 
@@ -746,9 +1033,33 @@ static void OnLeftTriggerAxis(const struct GamePad_AxisEvent* axisEvent) {
             it->second.leftTrigger = (uint8_t)(brakeValue * 255);
         }
     }
-    
-    NotifyAxisEvent(deviceId, GC_AXIS_LEFT_TRIGGER, brakeValue, 0.0);
-    
+
+    bool directHandled = false;
+    int32_t directSlot = -1;
+    bool directShouldSend = false;
+    int16_t directMask = 0;
+    DirectSlotState directSnapshot;
+    DirectOverlayState overlaySnapshot;
+    uint64_t directSeq = 0;
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        auto it = g_directDeviceToSlot.find(deviceId ? deviceId : "");
+        if (it != g_directDeviceToSlot.end() && it->second >= 0 && it->second < kMaxDirectSlots) {
+            directSlot = it->second;
+            DirectSlotState& slotState = g_directSlots[directSlot];
+            slotState.leftTrigger = ClampTriggerValue(brakeValue, g_directTriggerDeadzone);
+            if (IsDirectSlotActiveLocked(directSlot)) {
+                directShouldSend = true;
+                directHandled = true;
+                CaptureDirectSnapshotLocked(directSlot, directMask, directSnapshot, overlaySnapshot, directSeq);
+            }
+        }
+    }
+    SnapshotAndMaybeSendDirect(directSlot, directShouldSend, directMask, directSnapshot, overlaySnapshot, directSeq);
+    if (!directHandled) {
+        NotifyAxisEvent(deviceId, GC_AXIS_LEFT_TRIGGER, brakeValue, 0.0);
+    }
+
     if (deviceId) free(deviceId);
 }
 
@@ -773,9 +1084,33 @@ static void OnRightTriggerAxis(const struct GamePad_AxisEvent* axisEvent) {
             it->second.rightTrigger = (uint8_t)(gasValue * 255);
         }
     }
-    
-    NotifyAxisEvent(deviceId, GC_AXIS_RIGHT_TRIGGER, gasValue, 0.0);
-    
+
+    bool directHandled = false;
+    int32_t directSlot = -1;
+    bool directShouldSend = false;
+    int16_t directMask = 0;
+    DirectSlotState directSnapshot;
+    DirectOverlayState overlaySnapshot;
+    uint64_t directSeq = 0;
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        auto it = g_directDeviceToSlot.find(deviceId ? deviceId : "");
+        if (it != g_directDeviceToSlot.end() && it->second >= 0 && it->second < kMaxDirectSlots) {
+            directSlot = it->second;
+            DirectSlotState& slotState = g_directSlots[directSlot];
+            slotState.rightTrigger = ClampTriggerValue(gasValue, g_directTriggerDeadzone);
+            if (IsDirectSlotActiveLocked(directSlot)) {
+                directShouldSend = true;
+                directHandled = true;
+                CaptureDirectSnapshotLocked(directSlot, directMask, directSnapshot, overlaySnapshot, directSeq);
+            }
+        }
+    }
+    SnapshotAndMaybeSendDirect(directSlot, directShouldSend, directMask, directSnapshot, overlaySnapshot, directSeq);
+    if (!directHandled) {
+        NotifyAxisEvent(deviceId, GC_AXIS_RIGHT_TRIGGER, gasValue, 0.0);
+    }
+
     if (deviceId) free(deviceId);
 }
 
@@ -916,6 +1251,13 @@ void GameController_Uninit(void) {
     
     g_deviceStates.clear();
     g_deviceInfos.clear();
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        g_directSessionActive = false;
+        g_directMouseEmulation = false;
+        g_directGyroAssist = false;
+        ResetDirectStateLocked(true);
+    }
     g_initialized = false;
     
     // 关闭动态库
@@ -1777,6 +2119,324 @@ static napi_value NapiHeartbeatCheck(napi_env env, napi_callback_info info) {
     return result;
 }
 
+void GameController_SetDirectSessionActive(bool active) {
+    std::lock_guard<std::mutex> dlock(g_directMutex);
+    g_directSessionActive = active;
+    if (!active) {
+        ResetDirectStateLocked(false);
+    }
+}
+
+void GameController_BindDirectDevice(const char* deviceId, int32_t slot) {
+    if (!deviceId || slot < 0 || slot >= kMaxDirectSlots) return;
+    std::lock_guard<std::mutex> dlock(g_directMutex);
+    bool slotHadOtherDevice = false;
+    for (const auto& kv : g_directDeviceToSlot) {
+        if (kv.second == slot && kv.first != deviceId) {
+            slotHadOtherDevice = true;
+            break;
+        }
+    }
+    if (!slotHadOtherDevice) {
+        g_directSlots[slot] = DirectSlotState{};
+    }
+    g_directDeviceToSlot[deviceId] = slot;
+}
+
+void GameController_UnbindDirectDevice(const char* deviceId) {
+    if (!deviceId) return;
+    std::lock_guard<std::mutex> dlock(g_directMutex);
+    auto it = g_directDeviceToSlot.find(deviceId);
+    if (it == g_directDeviceToSlot.end()) return;
+    int32_t oldSlot = it->second;
+    g_directDeviceToSlot.erase(it);
+    if (oldSlot >= 0 && oldSlot < kMaxDirectSlots) {
+        bool stillUsed = false;
+        for (const auto& kv : g_directDeviceToSlot) {
+            if (kv.second == oldSlot) {
+                stillUsed = true;
+                break;
+            }
+        }
+        if (!stillUsed) {
+            g_directSlots[oldSlot] = DirectSlotState{};
+            g_directSlotReadyMask &= ~(1 << oldSlot);
+        }
+    }
+}
+
+static std::string GetNapiString(napi_env env, napi_value val) {
+    size_t len = 0;
+    if (napi_get_value_string_utf8(env, val, nullptr, 0, &len) != napi_ok || len == 0) {
+        return "";
+    }
+    std::string out(len, '\0');
+    napi_get_value_string_utf8(env, val, &out[0], len + 1, &len);
+    return out;
+}
+
+static napi_value NapiSetDirectSessionActive(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool active = false;
+    if (argc >= 1) napi_get_value_bool(env, args[0], &active);
+    GameController_SetDirectSessionActive(active);
+    return nullptr;
+}
+
+struct PendingDirectRelease {
+    bool send = false;
+    int16_t mask = 0;
+    DirectOverlayState overlay;
+    uint64_t seq = 0;
+};
+
+static void FlushDirectRelease(const PendingDirectRelease releases[kMaxDirectSlots]) {
+    for (int32_t i = 0; i < kMaxDirectSlots; ++i) {
+        if (releases[i].send) {
+            DirectSlotState emptyState;
+            SnapshotAndMaybeSendDirect(i, true, releases[i].mask, emptyState, releases[i].overlay, releases[i].seq);
+        }
+    }
+}
+
+static napi_value NapiSetDirectMouseEmulation(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool active = false;
+    if (argc >= 1) napi_get_value_bool(env, args[0], &active);
+    PendingDirectRelease releases[kMaxDirectSlots];
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        const bool wasBypassed = g_directMouseEmulation || g_directGyroAssist;
+        g_directMouseEmulation = active;
+        const bool nowBypassed = g_directMouseEmulation || g_directGyroAssist;
+        if (!wasBypassed && nowBypassed && g_directSessionActive) {
+            for (int32_t i = 0; i < kMaxDirectSlots; ++i) {
+                if ((g_directSlotReadyMask & (1 << i)) != 0) {
+                    g_directSlots[i] = DirectSlotState{};
+                    releases[i].send = true;
+                    releases[i].mask = g_directActiveMask;
+                    releases[i].overlay = g_directSlot0Overlay;
+                    releases[i].seq = ++g_directSlotSeq[i];
+                }
+            }
+        }
+    }
+    FlushDirectRelease(releases);
+    return nullptr;
+}
+
+static napi_value NapiSetDirectGyroAssist(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool active = false;
+    if (argc >= 1) napi_get_value_bool(env, args[0], &active);
+    PendingDirectRelease releases[kMaxDirectSlots];
+    {
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        const bool wasBypassed = g_directMouseEmulation || g_directGyroAssist;
+        g_directGyroAssist = active;
+        const bool nowBypassed = g_directMouseEmulation || g_directGyroAssist;
+        if (!wasBypassed && nowBypassed && g_directSessionActive) {
+            for (int32_t i = 0; i < kMaxDirectSlots; ++i) {
+                if ((g_directSlotReadyMask & (1 << i)) != 0) {
+                    g_directSlots[i] = DirectSlotState{};
+                    releases[i].send = true;
+                    releases[i].mask = g_directActiveMask;
+                    releases[i].overlay = g_directSlot0Overlay;
+                    releases[i].seq = ++g_directSlotSeq[i];
+                }
+            }
+        }
+    }
+    FlushDirectRelease(releases);
+    return nullptr;
+}
+
+static napi_value NapiSetDirectSlotReady(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 3) {
+        int32_t slot = 0, activeMask = 0;
+        bool ready = false;
+        napi_get_value_int32(env, args[0], &slot);
+        napi_get_value_bool(env, args[1], &ready);
+        napi_get_value_int32(env, args[2], &activeMask);
+        bool shouldFlush = false;
+        int16_t flushMask = 0;
+        DirectSlotState flushSnapshot;
+        DirectOverlayState flushOverlay;
+        uint64_t flushSeq = 0;
+        {
+            std::lock_guard<std::mutex> dlock(g_directMutex);
+            g_directActiveMask = static_cast<int16_t>(activeMask);
+            if (slot >= 0 && slot < kMaxDirectSlots) {
+                const bool wasReady = (g_directSlotReadyMask & (1 << slot)) != 0;
+                if (ready) {
+                    g_directSlotReadyMask |= static_cast<uint8_t>(1 << slot);
+                    if (!wasReady && IsDirectSlotActiveLocked(slot)) {
+                        shouldFlush = true;
+                        CaptureDirectSnapshotLocked(slot, flushMask, flushSnapshot, flushOverlay, flushSeq);
+                    }
+                } else {
+                    g_directSlotReadyMask &= static_cast<uint8_t>(~(1 << slot));
+                }
+            }
+        }
+        SnapshotAndMaybeSendDirect(slot, shouldFlush, flushMask, flushSnapshot, flushOverlay, flushSeq);
+    }
+    return nullptr;
+}
+
+static napi_value NapiSetDirectActiveMask(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1) {
+        int32_t activeMask = 0;
+        napi_get_value_int32(env, args[0], &activeMask);
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        g_directActiveMask = static_cast<int16_t>(activeMask);
+    }
+    return nullptr;
+}
+
+static napi_value NapiBindDirectDevice(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 2) {
+        std::string deviceId = GetNapiString(env, args[0]);
+        int32_t slot = -1;
+        napi_get_value_int32(env, args[1], &slot);
+        if (!deviceId.empty()) {
+            GameController_BindDirectDevice(deviceId.c_str(), slot);
+        }
+    }
+    return nullptr;
+}
+
+static napi_value NapiUnbindDirectDevice(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1) {
+        std::string deviceId = GetNapiString(env, args[0]);
+        if (!deviceId.empty()) {
+            GameController_UnbindDirectDevice(deviceId.c_str());
+        }
+    }
+    return nullptr;
+}
+
+static napi_value NapiSetDirectDeadzone(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 2) {
+        double stick = 0.07, trigger = 0.13;
+        napi_get_value_double(env, args[0], &stick);
+        napi_get_value_double(env, args[1], &trigger);
+        if (!std::isfinite(stick)) stick = 0.07;
+        if (!std::isfinite(trigger)) trigger = 0.13;
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        g_directStickDeadzone = std::clamp(stick, 0.0, 0.99);
+        g_directTriggerDeadzone = std::clamp(trigger, 0.0, 0.99);
+    }
+    return nullptr;
+}
+
+static napi_value NapiSetDirectButton2313Flag(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1) {
+        uint32_t flag = 0;
+        napi_get_value_uint32(env, args[0], &flag);
+        std::lock_guard<std::mutex> dlock(g_directMutex);
+        g_directButton2313Flag = flag;
+    }
+    return nullptr;
+}
+
+static napi_value NapiSetDirectButtonFlagState(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 3) {
+        int32_t slot = -1;
+        uint32_t flag = 0;
+        bool isPressed = false;
+        napi_get_value_int32(env, args[0], &slot);
+        napi_get_value_uint32(env, args[1], &flag);
+        napi_get_value_bool(env, args[2], &isPressed);
+        if (slot >= 0 && slot < kMaxDirectSlots && flag != 0) {
+            bool shouldSend = false;
+            int16_t mask = 0;
+            DirectSlotState snapshot;
+            DirectOverlayState overlay;
+            uint64_t seq = 0;
+            {
+                std::lock_guard<std::mutex> dlock(g_directMutex);
+                if (isPressed) {
+                    g_directSlots[slot].buttons |= flag;
+                } else {
+                    g_directSlots[slot].buttons &= ~flag;
+                }
+                if (IsDirectSlotActiveLocked(slot)) {
+                    shouldSend = true;
+                    CaptureDirectSnapshotLocked(slot, mask, snapshot, overlay, seq);
+                }
+            }
+            SnapshotAndMaybeSendDirect(slot, shouldSend, mask, snapshot, overlay, seq);
+        }
+    }
+    return nullptr;
+}
+
+static napi_value NapiSetDirectSlot0Overlay(napi_env env, napi_callback_info info) {
+    size_t argc = 7;
+    napi_value args[7] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 7) {
+        uint32_t buttons = 0;
+        int32_t lt = 0, rt = 0, lx = 0, ly = 0, rx = 0, ry = 0;
+        napi_get_value_uint32(env, args[0], &buttons);
+        napi_get_value_int32(env, args[1], &lt);
+        napi_get_value_int32(env, args[2], &rt);
+        napi_get_value_int32(env, args[3], &lx);
+        napi_get_value_int32(env, args[4], &ly);
+        napi_get_value_int32(env, args[5], &rx);
+        napi_get_value_int32(env, args[6], &ry);
+        bool shouldSend = false;
+        int16_t mask = 0;
+        DirectSlotState snapshot;
+        DirectOverlayState overlay;
+        uint64_t seq = 0;
+        {
+            std::lock_guard<std::mutex> dlock(g_directMutex);
+            g_directSlot0Overlay.buttons = buttons;
+            g_directSlot0Overlay.leftTrigger = static_cast<uint8_t>(std::clamp(lt, 0, 255));
+            g_directSlot0Overlay.rightTrigger = static_cast<uint8_t>(std::clamp(rt, 0, 255));
+            g_directSlot0Overlay.leftStickX = static_cast<int16_t>(std::clamp(lx, -32767, 32767));
+            g_directSlot0Overlay.leftStickY = static_cast<int16_t>(std::clamp(ly, -32767, 32767));
+            g_directSlot0Overlay.rightStickX = static_cast<int16_t>(std::clamp(rx, -32767, 32767));
+            g_directSlot0Overlay.rightStickY = static_cast<int16_t>(std::clamp(ry, -32767, 32767));
+            if (IsDirectSlotActiveLocked(0)) {
+                shouldSend = true;
+                CaptureDirectSnapshotLocked(0, mask, snapshot, overlay, seq);
+            }
+        }
+        SnapshotAndMaybeSendDirect(0, shouldSend, mask, snapshot, overlay, seq);
+    }
+    return nullptr;
+}
+
 /**
  * refreshDevices(): number
  * 主动刷新设备缓存 - 返回新发现的设备数量
@@ -1812,6 +2472,17 @@ napi_value GameControllerNapi_Init(napi_env env, napi_value exports) {
         { "getDeviceInfo", nullptr, NapiGetDeviceInfo, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "heartbeatCheck", nullptr, NapiHeartbeatCheck, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "refreshDevices", nullptr, NapiRefreshDevices, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectSessionActive", nullptr, NapiSetDirectSessionActive, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectMouseEmulation", nullptr, NapiSetDirectMouseEmulation, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectGyroAssist", nullptr, NapiSetDirectGyroAssist, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectSlotReady", nullptr, NapiSetDirectSlotReady, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectActiveMask", nullptr, NapiSetDirectActiveMask, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "bindDirectDevice", nullptr, NapiBindDirectDevice, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "unbindDirectDevice", nullptr, NapiUnbindDirectDevice, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectDeadzone", nullptr, NapiSetDirectDeadzone, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectButton2313Flag", nullptr, NapiSetDirectButton2313Flag, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectButtonFlagState", nullptr, NapiSetDirectButtonFlagState, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setDirectSlot0Overlay", nullptr, NapiSetDirectSlot0Overlay, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     
     napi_define_properties(env, gameControllerObj, sizeof(props) / sizeof(props[0]), props);

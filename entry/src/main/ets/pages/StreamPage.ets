@@ -586,6 +586,7 @@ struct StreamPage {
       onGamepadDisconnected: (deviceId: number) => {
         Logger.info('StreamPage', `手柄已断开: ID ${deviceId}`);
         this.controllerTypes.delete(deviceId);
+        this.viewModel.onPhysicalControllerDisconnected(deviceId);
         ToastQueue.show({ message: '手柄已断开' });
       },
       onGamepadInput: (deviceId: number, state: GamepadState) => {

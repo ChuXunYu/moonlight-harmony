@@ -112,6 +112,27 @@ export function isIPv4Address(address: string): boolean {
   return parseIPv4(address) !== null;
 }
 
+/**
+ * 判断 IPv4 地址是否落在指定 IPv4 CIDR 网段内
+ */
+export function isIPv4InCidr(ip: string, cidrAddr: string, prefixLength: number): boolean {
+  if (!Number.isInteger(prefixLength) || prefixLength < 0 || prefixLength > 32) {
+    return false;
+  }
+  const ipBytes = parseIPv4(ip);
+  const netBytes = parseIPv4(cidrAddr);
+  if (!ipBytes || !netBytes) {
+    return false;
+  }
+  if (prefixLength === 0) {
+    return true;
+  }
+  const ipNum = ((ipBytes[0] << 24) | (ipBytes[1] << 16) | (ipBytes[2] << 8) | ipBytes[3]) >>> 0;
+  const netNum = ((netBytes[0] << 24) | (netBytes[1] << 16) | (netBytes[2] << 8) | netBytes[3]) >>> 0;
+  const mask = (0xFFFFFFFF << (32 - prefixLength)) >>> 0;
+  return ((ipNum & mask) >>> 0) === ((netNum & mask) >>> 0);
+}
+
 // ─────────────────────── IPv6 工具 ───────────────────────
 
 /**

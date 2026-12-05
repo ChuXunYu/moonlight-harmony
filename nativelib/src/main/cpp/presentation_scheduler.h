@@ -54,7 +54,7 @@ private:
     void ApplySlowDriftCorrection(int64_t decodedAtNs, int64_t& targetTimeNs);
 
     int64_t frameIntervalNs_ = 16666667LL;
-    int64_t initialLeadNs_ = 18666667LL;
+    int64_t initialLeadNs_ = 10000000LL;
     int64_t submitLeadNs_ = 2000000LL;
     int64_t discontinuityNs_ = 250000000LL;
 

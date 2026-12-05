@@ -9,7 +9,7 @@
  */
 
 import { connection } from '@kit.NetworkKit';
-import { isIPv4Address, isIPv6Address, isLanAddress, isPublicAddress, parseAddressAndPort } from '../../utils/NetHelper';
+import { isIPv4Address, isIPv4InCidr, isIPv6Address, isLanAddress, isPublicAddress, parseAddressAndPort } from '../../utils/NetHelper';
 import { Logger } from '../../common/Logger';
 
 export enum ConnectionPath {
@@ -142,10 +142,95 @@ export class ConnectionPathService {
       }
     }
 
+    if (!isVpn && resolvedAddresses.length > 0) {
+      const splitVpnMatched = await ConnectionPathService.matchesActiveSplitVpn(resolvedAddresses, netId);
+      if (splitVpnMatched) {
+        isVpn = true;
+        bearerKey = bearerKey === 'unknown' ? 'vpn-split' : bearerKey + ',vpn-split';
+      }
+    }
+
     const path = ConnectionPathService.classify(resolvedAddresses, isVpn, isCellular);
     const targetAddress = ConnectionPathService.pickTargetAddress(resolvedAddresses, path);
     return new ConnectionPathInfo(path, targetHost, targetAddress, netId, bearerKey,
       isVpn, isCellular, isMetered, localNetworkKey);
+  }
+
+  static matchesVpnProperties(targetAddresses: string[], props: connection.ConnectionProperties): boolean {
+    if (targetAddresses.length === 0) {
+      return false;
+    }
+    if (props.routes) {
+      for (let i = 0; i < props.routes.length; i++) {
+        const route = props.routes[i];
+        const destAddr = route.destination?.address?.address;
+        const prefixLen = route.destination?.prefixLength;
+        if (destAddr && typeof prefixLen === 'number' && prefixLen > 0 && prefixLen <= 32 && isIPv4Address(destAddr)) {
+          for (let j = 0; j < targetAddresses.length; j++) {
+            if (isIPv4InCidr(targetAddresses[j], destAddr, prefixLen)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    if (props.linkAddresses) {
+      for (let i = 0; i < props.linkAddresses.length; i++) {
+        const linkAddr = props.linkAddresses[i];
+        const addrStr = linkAddr.address?.address;
+        const prefixLen = linkAddr.prefixLength;
+        if (addrStr && typeof prefixLen === 'number' && prefixLen > 0 && prefixLen <= 32 && isIPv4Address(addrStr)) {
+          for (let j = 0; j < targetAddresses.length; j++) {
+            if (isIPv4InCidr(targetAddresses[j], addrStr, prefixLen)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private static async matchesActiveSplitVpn(targetAddresses: string[], defaultNetId: number): Promise<boolean> {
+    try {
+      const allNets = await connection.getAllNets();
+      for (let i = 0; i < allNets.length; i++) {
+        const net = allNets[i];
+        if (net.netId === defaultNetId) {
+          continue;
+        }
+        try {
+          const caps = await connection.getNetCapabilities(net);
+          let netIsVpn = false;
+          if (caps.bearerTypes) {
+            for (let b = 0; b < caps.bearerTypes.length; b++) {
+              if (caps.bearerTypes[b] === connection.NetBearType.BEARER_VPN) {
+                netIsVpn = true;
+                break;
+              }
+            }
+          }
+          if (!netIsVpn && caps.networkCap &&
+            caps.networkCap.indexOf(connection.NetCap.NET_CAPABILITY_NOT_VPN) < 0) {
+            netIsVpn = true;
+          }
+          if (!netIsVpn) {
+            continue;
+          }
+          const props = await connection.getConnectionProperties(net);
+          if (ConnectionPathService.matchesVpnProperties(targetAddresses, props)) {
+            Logger.info('ConnectionPathService',
+              `ConnectionPathService: 目标命中分流 VPN (netId=${net.netId}, iface=${props.interfaceName})`);
+            return true;
+          }
+        } catch (err) {
+          Logger.warn('ConnectionPathService', 'ConnectionPathService: 检查候选 VPN 网络失败: ' + String(err));
+        }
+      }
+    } catch (err) {
+      Logger.warn('ConnectionPathService', 'ConnectionPathService: getAllNets 失败: ' + String(err));
+    }
+    return false;
   }
 
   private static pickTargetAddress(addresses: string[], path: ConnectionPath): string {

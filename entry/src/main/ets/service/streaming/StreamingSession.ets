@@ -26,6 +26,7 @@ import { parseAddressAndPort, parseRtspSessionHost } from '../../utils/NetHelper
 import { common, abilityAccessCtrl, bundleManager, Permissions } from '@kit.AbilityKit';
 import { display } from '@kit.ArkUI';
 import { GamepadManager } from '../input/GamepadManager';
+import { gameControllerService } from '../input/GameControllerService';
 import { MoonlightButton } from '../input/GamepadTypes';
 import { UsbForwardingService } from '../usbdriver/UsbForwardingService';
 import { MicrophoneStream } from '../microphone/MicrophoneStream';
@@ -34,7 +35,7 @@ import { AudioVibrationService } from '../AudioVibrationService';
 import { AdaptiveBitrateService } from './AdaptiveBitrateService';
 import { NetworkBoostService } from '../network/NetworkBoostService';
 import { BandwidthProbeService } from '../network/BandwidthProbeService';
-import { ConnectionPathInfo, ConnectionPathService } from '../network/ConnectionPathService';
+import { ConnectionPath, ConnectionPathInfo, ConnectionPathService } from '../network/ConnectionPathService';
 import { SettingsService } from '../SettingsService';
 import { Ds5TouchpadInputSink } from '../input/Ds5TouchpadGestureHandler';
 import { onClipboardDataReceived } from '../jni/ClipboardBridge';
@@ -809,6 +810,7 @@ export class StreamingSession implements Ds5TouchpadInputSink {
       this.applyPostConnectionSettings(config);
 
       this.isRunning = true;
+      GamepadManager.getInstance().setDirectSessionActive(true);
       // Network Boost Kit: 声明实时游戏类业务，让系统优先调度
       this.networkBoostGeneration = NetworkBoostService.getInstance().start();
       // Network Boost Kit: 注册串流 socket 流描述，获得 per-flow 调度优先级。
@@ -1172,7 +1174,10 @@ export class StreamingSession implements Ds5TouchpadInputSink {
       return;
     }
     this.ds5TouchpadButtonPressed = pressed;
-    this.sendControllerStateSnapshot(0, this.getControllerState(0));
+    this.syncDirectSlot0Overlay();
+    if (!GamepadManager.getInstance().isDirectSlotActive(0)) {
+      this.sendControllerStateSnapshot(0, this.getControllerState(0));
+    }
   }
 
   /**
@@ -1193,7 +1198,10 @@ export class StreamingSession implements Ds5TouchpadInputSink {
       buttonFlags: buttonFlags, leftTrigger: leftTrigger, rightTrigger: rightTrigger,
       leftStickX: leftStickX, leftStickY: leftStickY, rightStickX: rightStickX, rightStickY: rightStickY,
     };
-    this.sendControllerStateSnapshot(controllerIndex, this.getControllerState(controllerIndex));
+    this.syncDirectSlot0Overlay();
+    if (!GamepadManager.getInstance().isDirectSlotActive(controllerIndex)) {
+      this.sendControllerStateSnapshot(controllerIndex, this.getControllerState(controllerIndex));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1260,6 +1268,32 @@ export class StreamingSession implements Ds5TouchpadInputSink {
     }
     this.physicalControllerArrived.delete(controllerIndex);
     this.ensurePhysicalControllerArrival(controllerIndex, controllerType);
+  }
+
+  /**
+   * 物理手柄断开时清理 arrival/direct 状态，并通知主机释放按键或移除槽位。
+   * 保留 slot 0 上仍在使用的虚拟手柄/DS5 触摸板状态。
+   */
+  handlePhysicalControllerDisconnected(controllerIndex: number): void {
+    if (controllerIndex < 0 || controllerIndex > 3) return;
+    this.physicalControllerArrived.delete(controllerIndex);
+    this.physicalControllerTypes.delete(controllerIndex);
+    this.controllerStates.delete(controllerIndex);
+
+    if (!this.isRunning) {
+      GamepadManager.getInstance().notifyDirectSlotReady(controllerIndex, false, this.activeGamepadMask);
+      return;
+    }
+
+    if (controllerIndex === 0 && this.virtualControllerArrived) {
+      GamepadManager.getInstance().notifyDirectSlotReady(0, false, this.activeGamepadMask);
+      this.sendControllerStateSnapshot(0, this.cloneControllerState(this.controllerState));
+      return;
+    }
+
+    this.activeGamepadMask &= ~(1 << controllerIndex);
+    GamepadManager.getInstance().notifyDirectSlotReady(controllerIndex, false, this.activeGamepadMask);
+    this.nativeModule.sendMultiControllerInput(controllerIndex, this.activeGamepadMask, 0, 0, 0, 0, 0, 0, 0);
   }
 
   // ---------------------------------------------------------------------------
@@ -1868,9 +1902,10 @@ export class StreamingSession implements Ds5TouchpadInputSink {
       throw new Error('配置未设置');
     }
 
-    // 构建 supportedVideoFormats
+    // 构建 supportedVideoFormats 与视频能力掩码
     let supportedVideoFormats = 0x0001; // H.264
     let actualCodec: 'H.264' | 'HEVC' = this.config.codec;
+    let videoCapabilities = 0x01 | 0x02; // CAPABILITY_DIRECT_SUBMIT | CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC
 
     try {
       const caps = StreamingSession.getDecoderCapabilities();
@@ -1880,10 +1915,12 @@ export class StreamingSession implements Ds5TouchpadInputSink {
       if (caps.supportsHEVC) {
         supportedVideoFormats |= 0x0100;
         if (this.config.hdr) supportedVideoFormats |= 0x0200;
+        videoCapabilities |= 0x04; // CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC
       }
       if (caps.supportsAV1) {
         supportedVideoFormats |= 0x1000;
         if (this.config.hdr) supportedVideoFormats |= 0x2000;
+        videoCapabilities |= 0x40; // CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1
       }
       if (this.config.codec === 'HEVC' && !caps.supportsHEVC) {
         Logger.warn('StreamingSession', '设备不支持 HEVC，降级到 H.264');
@@ -1893,9 +1930,23 @@ export class StreamingSession implements Ds5TouchpadInputSink {
       Logger.warn('StreamingSession', `获取解码器能力失败: ${(err as Error).message}`);
       actualCodec = 'H.264';
       supportedVideoFormats = 0x0001;
+      videoCapabilities = 0x01 | 0x02;
     }
 
-    Logger.info('StreamingSession', `编解码器: ${actualCodec}, formats=0x${supportedVideoFormats.toString(16)}`);
+    const pathInfo = this.connectionPathInfo;
+    const useRemotePacketSizing = pathInfo !== null
+      ? (pathInfo.isVpn || pathInfo.isCellular ||
+         pathInfo.path === ConnectionPath.VPN ||
+         pathInfo.path === ConnectionPath.WAN ||
+         pathInfo.path === ConnectionPath.UNKNOWN)
+      : false;
+    const configuredPacketSize = this.config.packetSize > 0 ? this.config.packetSize : 1024;
+    const negotiatedPacketSize = useRemotePacketSizing ? Math.min(configuredPacketSize, 1024) : 1392;
+    const negotiatedStreamingRemotely = useRemotePacketSizing ? 1 : 2;
+
+    Logger.info('StreamingSession', `编解码器: ${actualCodec}, formats=0x${supportedVideoFormats.toString(16)}, ` +
+      `caps=0x${videoCapabilities.toString(16)}, path=${pathInfo?.path ?? 'NONE'}, ` +
+      `packetSize=${negotiatedPacketSize}, streamingRemotely=${negotiatedStreamingRemotely}`);
 
     // 生成 IV: 前4字节 = riKeyId (big-endian), 后12字节 = 0
     const riAesIv = new ArrayBuffer(16);
@@ -1933,13 +1984,13 @@ export class StreamingSession implements Ds5TouchpadInputSink {
           this.serverCodecModeSupport,
           this.config!.width, this.config!.height, this.config!.fps,
           this.config!.bitrate,
-          1392, // packetSize (will be capped by moonlight-common-c for remote)
-          2,    // streamingRemotely: STREAM_CFG_AUTO - let moonlight-common-c auto-detect
+          negotiatedPacketSize,
+          negotiatedStreamingRemotely,
           this.config!.audioConfig,
           supportedVideoFormats,
           this.config!.clientRefreshRateX100,
           this.riKey!, riAesIv,
-          0x01 | 0x02, // videoCapabilities: DIRECT_SUBMIT | RFI_AVC
+          videoCapabilities,
           this.config!.hdr ? 2 : 1, // colorSpace: REC_2020 / REC_709
           this.config!.colorRange,
           this.config!.hdr ? this.config!.hdrMode : HdrMode.SDR,
@@ -2070,6 +2121,7 @@ export class StreamingSession implements Ds5TouchpadInputSink {
 
     if (ret >= 0) {
       this.virtualControllerArrived = true;
+      gameControllerService.setDirectActiveMask(this.activeGamepadMask);
       Logger.info('StreamingSession', `[VirtualCtrl] arrival sent, index=${controllerIndex}, mask=0x${this.activeGamepadMask.toString(16)}`);
     } else {
       Logger.warn('StreamingSession', `[VirtualCtrl] arrival failed (ret=${ret}), will retry`);
@@ -2085,6 +2137,7 @@ export class StreamingSession implements Ds5TouchpadInputSink {
     if (this.virtualControllerArrived && controllerIndex === 0) {
       this.physicalControllerArrived.add(controllerIndex);
       this.physicalControllerTypes.set(controllerIndex, controllerType);
+      GamepadManager.getInstance().notifyDirectSlotReady(controllerIndex, true, this.activeGamepadMask);
       Logger.info('StreamingSession', `[Gamepad] reusing virtual arrival for physical slot ${controllerIndex}`);
       return;
     }
@@ -2124,12 +2177,15 @@ export class StreamingSession implements Ds5TouchpadInputSink {
     if (ret >= 0) {
       this.physicalControllerArrived.add(controllerIndex);
       this.physicalControllerTypes.set(controllerIndex, controllerType);
+      GamepadManager.getInstance().notifyDirectSlotReady(controllerIndex, true, this.activeGamepadMask);
       Logger.info('StreamingSession', `[Gamepad] arrival: index=${controllerIndex}, type=${reportedType}(orig=${controllerType}), ` +
         `caps=0x${capabilities.toString(16)}, mask=0x${this.activeGamepadMask.toString(16)}`);
     }
   }
 
   private resetControllerState(): void {
+    GamepadManager.getInstance().setDirectSessionActive(false);
+    gameControllerService.setDirectSlot0Overlay(0, 0, 0, 0, 0, 0, 0);
     this.virtualControllerArrived = false;
     this.physicalControllerArrived.clear();
     this.physicalControllerTypes.clear();
@@ -2168,6 +2224,20 @@ export class StreamingSession implements Ds5TouchpadInputSink {
     };
   }
 
+  private syncDirectSlot0Overlay(): void {
+    const overlayButtons = this.customControllerState.buttonFlags |
+      (this.ds5TouchpadEnabled && this.ds5TouchpadButtonPressed ? TOUCHPAD_FLAG : 0);
+    gameControllerService.setDirectSlot0Overlay(
+      overlayButtons,
+      this.customControllerState.leftTrigger,
+      this.customControllerState.rightTrigger,
+      this.customControllerState.leftStickX,
+      this.customControllerState.leftStickY,
+      this.customControllerState.rightStickX,
+      this.customControllerState.rightStickY
+    );
+  }
+
   private sendControllerStateSnapshot(controllerIndex: number, state: ControllerState): void {
     if (controllerIndex === 0) state = mergeControllerInput(state, this.customControllerState);
     const buttonFlags = controllerIndex === 0 && this.ds5TouchpadEnabled && this.ds5TouchpadButtonPressed
@@ -2193,6 +2263,7 @@ export class StreamingSession implements Ds5TouchpadInputSink {
     if (!hadSlot) return;
 
     const remainingMask = this.activeGamepadMask & ~1;
+    GamepadManager.getInstance().notifyDirectSlotReady(0, false, remainingMask);
     this.nativeModule.sendMultiControllerInput(0, remainingMask, 0, 0, 0, 0, 0, 0, 0);
     this.activeGamepadMask = remainingMask;
     this.virtualControllerArrived = false;

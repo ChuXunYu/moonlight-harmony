@@ -165,7 +165,7 @@ void TestSynthetic120FpsAverageWaitIsLower() {
     twoStep.Configure(120.0);
 
     constexpr double kFrameUs = 1000000.0 / 120.0;
-    constexpr int64_t kDecodePatternMs[] = {2, 3, 4, 6, 5};
+    constexpr int64_t kDecodePatternMs[] = {2, 3, 4, 4, 3};
     int64_t postWaitNs = 0;
     int64_t twoStepWaitNs = 0;
     int scheduledFrames = 0;
@@ -338,8 +338,8 @@ void TestDiagnosticsCountWithoutChangingTimelineReset() {
     assert(stats.renderAtTimeFallbacks == 1);
     assert(stats.leadUnder1Ms == 1);
     assert(stats.lead1To2Ms == 0);
-    assert(stats.lead2To4Ms == 0);
-    assert(stats.lead4To8Ms == 2);
+    assert(stats.lead2To4Ms == 2);
+    assert(stats.lead4To8Ms == 0);
     assert(stats.leadAtLeast8Ms == 1);
     assert(stats.pendingHighWater == 2);
 

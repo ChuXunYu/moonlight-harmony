@@ -598,6 +598,11 @@ export class StreamViewModel {
   refreshGamepadCapabilities(controllerIndex: number, controllerType: number): void {
     this.streamingSession?.refreshPhysicalControllerCapabilities(controllerIndex, controllerType);
   }
+
+  /** 物理手柄断开时通知会话层清理 arrival、activeGamepadMask 与 native direct 状态。 */
+  onPhysicalControllerDisconnected(controllerIndex: number): void {
+    this.streamingSession?.handlePhysicalControllerDisconnected(controllerIndex);
+  }
   
   /**
    * 获取串流会话

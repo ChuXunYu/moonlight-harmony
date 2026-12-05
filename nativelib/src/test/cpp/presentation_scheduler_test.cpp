@@ -1,5 +1,6 @@
 #include "presentation_scheduler.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -21,8 +22,16 @@ void TestStableBaselineLead() {
     for (double fps : {30.0, 59.94, 60.0, 90.0, 119.88, 120.0}) {
         PtsPresentationScheduler scheduler;
         scheduler.Configure(fps);
-        assert(scheduler.GetInitialLeadNs() == FrameIntervalNs(fps) + 2 * kMs);
+        const int64_t interval = FrameIntervalNs(fps);
+        const int64_t baseReserve = std::clamp(interval / 2, 4 * kMs, 8 * kMs);
+        assert(scheduler.GetInitialLeadNs() == baseReserve + 2 * kMs);
     }
+    PtsPresentationScheduler s60;
+    s60.Configure(60.0);
+    assert(s60.GetInitialLeadNs() <= 10 * kMs);
+    PtsPresentationScheduler s120;
+    s120.Configure(120.0);
+    assert(s120.GetInitialLeadNs() <= 6500000LL);
 }
 
 void TestInitialTargetUsesPtsTimelineWithoutSlotQuantization() {
@@ -107,9 +116,9 @@ void TestSmallLateFrameShiftsWholeTimeline() {
 
     const PresentationPlan first = scheduler.PlanFrame(0, kStartNs);
     const PresentationPlan shifted = scheduler.PlanFrame(
-        16667, kStartNs + 37 * kMs);
+        16667, kStartNs + 28 * kMs);
     const PresentationPlan next = scheduler.PlanFrame(
-        33333, kStartNs + 53 * kMs);
+        33333, kStartNs + 44 * kMs);
 
     assert(first.action == PresentationAction::SCHEDULE);
     assert(shifted.action == PresentationAction::SCHEDULE);
@@ -126,7 +135,7 @@ void TestLateShiftDebtIsReclaimedAfterRecovery() {
 
     scheduler.PlanFrame(0, kStartNs);
     const PresentationPlan shifted = scheduler.PlanFrame(
-        16667, kStartNs + 36 * kMs);
+        16667, kStartNs + 27 * kMs);
     const PresentationPlan recovered = scheduler.PlanFrame(
         50000, kStartNs + 50 * kMs);
 

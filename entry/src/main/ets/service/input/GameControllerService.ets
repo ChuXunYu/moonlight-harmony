@@ -63,6 +63,17 @@ interface NativeGameController {
   getDeviceInfo(index: number): GameControllerDeviceInfo | null;
   heartbeatCheck(): number;  // 心跳检测 - 返回断开的设备数量
   refreshDevices(): number;  // 主动刷新设备缓存 - 返回新发现的设备数量
+  setDirectSessionActive(active: boolean): void;
+  setDirectMouseEmulation(active: boolean): void;
+  setDirectGyroAssist(active: boolean): void;
+  setDirectSlotReady(slot: number, ready: boolean, activeMask: number): void;
+  setDirectActiveMask(activeMask: number): void;
+  bindDirectDevice(deviceId: string, slot: number): void;
+  unbindDirectDevice(deviceId: string): void;
+  setDirectDeadzone(stickDeadzone: number, triggerDeadzone: number): void;
+  setDirectButton2313Flag(flag: number): void;
+  setDirectButtonFlagState(slot: number, flag: number, isPressed: boolean): void;
+  setDirectSlot0Overlay(buttons: number, lt: number, rt: number, lx: number, ly: number, rx: number, ry: number): void;
   
   // 常量
   AXIS_LEFT_THUMBSTICK: number;
@@ -350,6 +361,50 @@ export class GameControllerService {
       return 0;
     }
     return native.heartbeatCheck();
+  }
+
+  setDirectSessionActive(active: boolean): void {
+    native?.setDirectSessionActive(active);
+  }
+
+  setDirectMouseEmulation(active: boolean): void {
+    native?.setDirectMouseEmulation(active);
+  }
+
+  setDirectGyroAssist(active: boolean): void {
+    native?.setDirectGyroAssist(active);
+  }
+
+  setDirectSlotReady(slot: number, ready: boolean, activeMask: number): void {
+    native?.setDirectSlotReady(slot, ready, activeMask);
+  }
+
+  setDirectActiveMask(activeMask: number): void {
+    native?.setDirectActiveMask(activeMask);
+  }
+
+  bindDirectDevice(deviceId: string, slot: number): void {
+    native?.bindDirectDevice(deviceId, slot);
+  }
+
+  unbindDirectDevice(deviceId: string): void {
+    native?.unbindDirectDevice(deviceId);
+  }
+
+  setDirectDeadzone(stickDeadzone: number, triggerDeadzone: number): void {
+    native?.setDirectDeadzone(stickDeadzone, triggerDeadzone);
+  }
+
+  setDirectButton2313Flag(flag: number): void {
+    native?.setDirectButton2313Flag(flag);
+  }
+
+  setDirectButtonFlagState(slot: number, flag: number, isPressed: boolean): void {
+    native?.setDirectButtonFlagState(slot, flag, isPressed);
+  }
+
+  setDirectSlot0Overlay(buttons: number, lt: number, rt: number, lx: number, ly: number, rx: number, ry: number): void {
+    native?.setDirectSlot0Overlay(buttons, lt, rt, lx, ly, rx, ry);
   }
 }
 
