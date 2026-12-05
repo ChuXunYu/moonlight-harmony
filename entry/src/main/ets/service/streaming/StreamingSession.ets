@@ -36,7 +36,8 @@ import { AdaptiveBitrateService } from './AdaptiveBitrateService';
 import { NetworkBoostService } from '../network/NetworkBoostService';
 import { BandwidthProbeService } from '../network/BandwidthProbeService';
 import { ConnectionPath, ConnectionPathInfo, ConnectionPathService } from '../network/ConnectionPathService';
-import { SettingsService } from '../SettingsService';
+import { SettingsService, SettingsKeys } from '../SettingsService';
+import { PreferencesUtil } from '../../utils/PreferencesUtil';
 import { Ds5TouchpadInputSink } from '../input/Ds5TouchpadGestureHandler';
 import { onClipboardDataReceived } from '../jni/ClipboardBridge';
 import { sampleDisplayBrightness, MeasuredBrightnessProfile } from './BrightnessSampler';
@@ -281,7 +282,7 @@ interface StreamCallbacks {
   audioHapticFrame?: (frame: AudioHapticFrame) => void;
 }
 
-interface VideoStats {
+export interface VideoStats {
   framesDecoded: number;
   codecOutputFrames: number;
   framesDropped: number;
@@ -1300,6 +1301,15 @@ export class StreamingSession implements Ds5TouchpadInputSink {
   // 性能统计
   // ---------------------------------------------------------------------------
 
+  /** 无副作用读取原生解码/帧率统计（不翻转 ABR 丢包窗口） */
+  getRawVideoStats(): VideoStats | null {
+    try {
+      return this.nativeModule.getVideoStats();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /**
    * 获取实时性能统计
    */
@@ -1490,10 +1500,24 @@ export class StreamingSession implements Ds5TouchpadInputSink {
       const decision = await BandwidthProbeService.getInstance().resolveInitialBitrate(
         this.computerId, this.selectedAddress, this.config.bitrate, this.nvHttp,
         this.connectionPathInfo || undefined);
-      this.config.bitrate = decision.bitrateKbps;
+      let effectiveBitrate = decision.bitrateKbps;
+      let vpnColdStartCapped = false;
+      // VPN 路径且主动探测未产出结果时，若同时开启了探测与 ABR，将冷启动初始码率保守钳位在
+      // 12000 Kbps（严格低于 HIGH_AUDIO_BITRATE_THRESHOLD=15000，避免 512kbps Opus 叠加打爆热点），
+      // 后续由 ABR 按实际链路平稳上探至 userBitrateLimitKbps。
+      if (decision.path === ConnectionPath.VPN && !decision.probeApplied && effectiveBitrate >= 15000) {
+        const probeSettings = await SettingsService.getInstance().getBandwidthProbeSettings();
+        const abrEnabled = await PreferencesUtil.get<boolean>(SettingsKeys.ADAPTIVE_BITRATE, false);
+        if (probeSettings.probeEnabled && abrEnabled) {
+          effectiveBitrate = 12000;
+          vpnColdStartCapped = true;
+        }
+      }
+      this.config.bitrate = effectiveBitrate;
       Logger.info('StreamingSession', 'StreamingSession: 初始码率路径=' + decision.path + ', userLimit=' +
-        decision.userLimitKbps.toString() + 'kbps, effective=' + decision.bitrateKbps.toString() +
-        'kbps, probeApplied=' + decision.probeApplied.toString() + ', measured=' +
+        decision.userLimitKbps.toString() + 'kbps, effective=' + effectiveBitrate.toString() +
+        'kbps, probeApplied=' + decision.probeApplied.toString() + ', vpnColdCap=' +
+        vpnColdStartCapped.toString() + ', measured=' +
         Math.round(decision.measuredKbps).toString() + 'kbps');
     } catch (err) {
       Logger.warn('StreamingSession', 'StreamingSession: 初始码率策略回退到原配置: ' + String(err));

@@ -144,7 +144,12 @@ int AudioRenderer::Init(const AudioRendererConfig& config) {
     
     // 动态分配环形缓冲区：根据实际声道数和采样率计算容量
     // 兼容模式使用更大的缓冲区（120ms，与 v724 行为一致）
-    int bufferMs = audioCompatMode_ ? TARGET_BUFFER_COMPAT_MS : TARGET_BUFFER_MS;
+    int bufferMs = audioCompatMode_
+        ? TARGET_BUFFER_COMPAT_MS
+        : (config.targetBufferMs > 0 ? config.targetBufferMs : TARGET_BUFFER_MS);
+    maxAudioLatencyMs_ = std::min(
+        (config.maxLatencyMs > 0) ? config.maxLatencyMs : MAX_AUDIO_LATENCY_MS,
+        bufferMs);
     int usableSamples = config_.sampleRate * config_.channelCount * bufferMs / 1000;
     // 对齐到帧边界（channelCount × samplesPerFrame）
     int frameSize = config_.channelCount * config_.samplesPerFrame;
@@ -160,12 +165,12 @@ int AudioRenderer::Init(const AudioRendererConfig& config) {
     memset(ringBuffer_, 0, ringCapacity_ * sizeof(int16_t));
     
     OH_LOG_INFO(LOG_APP, "Ring buffer: capacity=%{public}d samples (%{public}dms for %{public}dch @%{public}dHz), "
-                "latency cap=%{public}s, compat=%{public}s",
+                "latency cap=%{public}dms, compat=%{public}s",
                 ringCapacity_ - 1,
                 bufferMs,
                 config_.channelCount,
                 config_.sampleRate,
-                audioCompatMode_ ? "disabled" : "40ms",
+                audioCompatMode_ ? 0 : maxAudioLatencyMs_,
                 audioCompatMode_ ? "true" : "false");
     
     OH_LOG_INFO(LOG_APP, "Initializing audio renderer: sampleRate=%{public}d, channels=%{public}d, samplesPerFrame=%{public}d",
@@ -783,9 +788,9 @@ OH_AudioData_Callback_Result AudioRenderer::OnWriteData(OH_AudioRenderer* render
     if (!self->audioCompatMode_ && available > 0 && self->config_.sampleRate > 0) {
         int bufferedFrames = available / channelCount;
         double latencyMs = (double)bufferedFrames * 1000.0 / self->config_.sampleRate;
-        if (latencyMs > MAX_AUDIO_LATENCY_MS) {
-            // 跳到只保留 MAX_AUDIO_LATENCY_MS/2 的数据，给后续帧留余量
-            int targetSamples = self->config_.sampleRate * channelCount * MAX_AUDIO_LATENCY_MS / 2 / 1000;
+        if (latencyMs > self->maxAudioLatencyMs_) {
+            // 跳到只保留 maxAudioLatencyMs_/2 的数据，给后续帧留余量
+            int targetSamples = self->config_.sampleRate * channelCount * self->maxAudioLatencyMs_ / 2 / 1000;
             // 对齐到帧边界
             targetSamples = (targetSamples / channelCount) * channelCount;
             int toDrop = available - targetSamples;
@@ -958,6 +963,9 @@ namespace AudioRendererInstance {
 static bool g_enableSpatialAudio = false;
 // 音频兼容模式（增大缓冲区 + 禁用延迟裁剪）
 static bool g_audioCompatMode = false;
+// 自适应音频抖动缓冲配置（VPN/WAN 等远程路径可适当放宽）
+static std::atomic<int> g_audioTargetBufferMs{0};
+static std::atomic<int> g_audioMaxLatencyMs{0};
 
 void SetSpatialAudioEnabled(bool enabled) {
     g_enableSpatialAudio = enabled;
@@ -975,6 +983,13 @@ void SetAudioCompatMode(bool enabled) {
 
 bool IsAudioCompatMode() {
     return g_audioCompatMode;
+}
+
+void SetAudioJitterProfile(int targetBufferMs, int maxLatencyMs) {
+    g_audioTargetBufferMs.store(targetBufferMs, std::memory_order_relaxed);
+    g_audioMaxLatencyMs.store(maxLatencyMs, std::memory_order_relaxed);
+    OH_LOG_INFO(LOG_APP, "Audio jitter profile: targetBufferMs=%{public}d, maxLatencyMs=%{public}d",
+                targetBufferMs, maxLatencyMs);
 }
 
 int Init(int sampleRate, int channelCount, int samplesPerFrame) {
@@ -995,6 +1010,8 @@ int Init(int sampleRate, int channelCount, int samplesPerFrame) {
     config.volume = 1.0f;
     config.enableSpatialAudio = g_enableSpatialAudio;
     config.audioCompatMode = g_audioCompatMode;
+    config.targetBufferMs = g_audioTargetBufferMs.load(std::memory_order_relaxed);
+    config.maxLatencyMs = g_audioMaxLatencyMs.load(std::memory_order_relaxed);
     
     int ret = renderer->Init(config);
     if (ret == 0) {

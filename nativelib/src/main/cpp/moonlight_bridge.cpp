@@ -423,6 +423,11 @@ static bool PrepareStartConnection(napi_env env, napi_value* args, size_t argc, 
     streamConfig->bitrate = bitrate;
     streamConfig->packetSize = packetSize;
     streamConfig->streamingRemotely = streamingRemotely;
+    if (streamingRemotely == 1) {
+        AudioRendererInstance::SetAudioJitterProfile(90, 70);
+    } else {
+        AudioRendererInstance::SetAudioJitterProfile(0, 0);
+    }
     streamConfig->audioConfiguration = audioConfiguration;
     streamConfig->supportedVideoFormats = supportedVideoFormats;
     streamConfig->clientRefreshRateX100 = clientRefreshRateX100;

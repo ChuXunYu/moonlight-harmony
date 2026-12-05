@@ -41,6 +41,8 @@ struct AudioRendererConfig {
     float volume;             // 音量 (0.0 - 1.0, 默认 1.0)
     bool enableSpatialAudio;  // 是否启用空间音频（HarmonyOS 5.0+）
     bool audioCompatMode;     // 音频兼容模式（增大缓冲区 + 禁用延迟裁剪）
+    int targetBufferMs = 0;   // 目标环形缓冲时长（ms，0=使用默认 TARGET_BUFFER_MS）
+    int maxLatencyMs = 0;     // 延迟裁剪阈值（ms，0=使用默认 MAX_AUDIO_LATENCY_MS）
 };
 
 /**
@@ -168,6 +170,7 @@ private:
     static constexpr int MAX_AUDIO_LATENCY_MS = 40;       // 延迟丢弃阈值（毫秒），匹配 Android
     
     bool audioCompatMode_ = false;  // 兼容模式标志
+    int maxAudioLatencyMs_ = MAX_AUDIO_LATENCY_MS;
     int ringCapacity_ = 0;          // 实际环形缓冲区容量（int16_t 数量，含 SPSC 保留位）
     int16_t* ringBuffer_ = nullptr; // 动态分配的环形缓冲区
     std::atomic<int> ringHead_{0};  // 消费者读位置（OnWriteData 更新）
@@ -233,6 +236,11 @@ namespace AudioRendererInstance {
      * 获取音频兼容模式是否启用
      */
     bool IsAudioCompatMode();
+
+    /**
+     * 设置远程/VPN 场景自适应音频抖动缓冲配置（0 表示恢复默认 LAN 值）
+     */
+    void SetAudioJitterProfile(int targetBufferMs, int maxLatencyMs);
     
     /**
      * 初始化音频渲染器

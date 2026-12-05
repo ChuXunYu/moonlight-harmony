@@ -669,7 +669,11 @@ int VideoDecoder::Init(const VideoDecoderConfig& config, OHNativeWindow* window)
     // 2) 解码器 input/output buffer 请求值
     // 0 表示自动：默认统一解析为 2。
     int effectiveBufferCount = ResolveEffectiveBufferCount(config_.bufferCount, config_.decoderMode);
-    maxPendingFrames_ = static_cast<size_t>(effectiveBufferCount > 0 ? effectiveBufferCount : kMinBufferCount);
+    const size_t basePending = static_cast<size_t>(effectiveBufferCount > 0 ? effectiveBufferCount : kMinBufferCount);
+    maxPendingFrames_ = (config_.decoderMode == DecoderMode::SYNC)
+        ? std::max<size_t>(basePending, static_cast<size_t>(4))
+        : basePending;
+    pendingFrameCount_.store(0, std::memory_order_relaxed);
     OH_LOG_INFO(LOG_APP, "{Init} Queue depth resolved: requested=%{public}d, effective=%{public}d, mode=%{public}s, softwareQueue=%{public}zu",
                 config_.bufferCount, effectiveBufferCount,
                 config_.decoderMode == DecoderMode::SYNC ? "SYNC" : "ASYNC",
@@ -951,6 +955,7 @@ int VideoDecoder::Stop() {
     {
         std::lock_guard<std::mutex> lock(pendingFrameMutex_);
         while (!pendingFrameQueue_.empty()) pendingFrameQueue_.pop();
+        pendingFrameCount_.store(0, std::memory_order_relaxed);
     }
     
     OH_LOG_INFO(LOG_APP, "Video decoder stopped");
@@ -1011,6 +1016,7 @@ void VideoDecoder::Cleanup() {
     {
         std::lock_guard<std::mutex> lock(pendingFrameMutex_);
         while (!pendingFrameQueue_.empty()) pendingFrameQueue_.pop();
+        pendingFrameCount_.store(0, std::memory_order_relaxed);
     }
     
     // 清空时间戳环
@@ -1197,6 +1203,7 @@ int VideoDecoder::SubmitDecodeUnitScatter(const BufferSegment* segments, int seg
                         pendingFrameQueue_.pop();
                         cleared++;
                     }
+                    pendingFrameCount_.store(0, std::memory_order_relaxed);
                     if (cleared > 0) {
                         OH_LOG_WARN(LOG_APP, "L4 burst flush: cleared %{public}d queued frames", cleared);
                     }
@@ -1299,6 +1306,7 @@ int VideoDecoder::SubmitDecodeUnitScatter(const BufferSegment* segments, int seg
             frame.presentationTarget = presentationTarget.GetTarget();
             
             pendingFrameQueue_.push(std::move(frame));
+            pendingFrameCount_.store(pendingFrameQueue_.size(), std::memory_order_relaxed);
             pendingFrameCond_.notify_one();
             presentationTarget.Commit();
             
@@ -1472,11 +1480,10 @@ VideoDecoderStats VideoDecoder::GetStats() const {
         std::lock_guard<std::mutex> lock(statsMutex_);
         snapshot = stats_;
         snapshot.currentFps = receivedFrameRate_.GetRate(currentTimeMs);
-        codecOutputFrameRate_.Record(
-            currentTimeMs, codecOutputFrames_.load(std::memory_order_relaxed));
+    }
+    {
+        std::lock_guard<std::mutex> lock(outputRateMutex_);
         snapshot.codecOutputFps = codecOutputFrameRate_.GetRate(currentTimeMs);
-        renderedFrameRate_.Record(
-            currentTimeMs, decodedFrames_.load(std::memory_order_relaxed));
         snapshot.renderedFps = renderedFrameRate_.GetRate(currentTimeMs);
     }
 
@@ -1758,8 +1765,15 @@ void VideoDecoder::UpdateDecodedStats(int64_t enqueueTimeMs, uint32_t flags,
                                       int64_t currentTimeMs, bool presented) {
     const uint64_t outputFrames =
         codecOutputFrames_.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (presented) {
-        decodedFrames_.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t renderedFrames = presented
+        ? (decodedFrames_.fetch_add(1, std::memory_order_relaxed) + 1)
+        : 0;
+    {
+        std::lock_guard<std::mutex> lock(outputRateMutex_);
+        codecOutputFrameRate_.Record(currentTimeMs, outputFrames);
+        if (presented) {
+            renderedFrameRate_.Record(currentTimeMs, renderedFrames);
+        }
     }
     
     if (enqueueTimeMs > 0) {
@@ -1826,10 +1840,11 @@ void VideoDecoder::UpdateDecodedStats(int64_t enqueueTimeMs, uint32_t flags,
                     (lastWarningMs == 0 ||
                      currentTimeMs - lastWarningMs >= kPipelineWarningIntervalMs)) {
                     lastPipelineWarningTimeMs_.store(currentTimeMs, std::memory_order_relaxed);
-                    OH_LOG_WARN(LOG_APP, "Pipeline latency %{public}lldms critical for %{public}d frames (decode=%{public}lldms), flagging recovery",
+                    OH_LOG_WARN(LOG_APP, "Pipeline latency %{public}lldms critical for %{public}d frames (decode=%{public}lldms, pending=%{public}zu), flagging recovery",
                                 static_cast<long long>(pipelineLatencyMs),
                                 criticalFrames,
-                                static_cast<long long>(decodeTimeMs));
+                                static_cast<long long>(decodeTimeMs),
+                                pendingFrameCount_.load(std::memory_order_relaxed));
                 }
             }
         } else {
@@ -2064,6 +2079,7 @@ void VideoDecoder::SyncDecodeLoop() {
                 {
                     std::lock_guard<std::mutex> lock(pendingFrameMutex_);
                     while (!pendingFrameQueue_.empty()) pendingFrameQueue_.pop();
+                    pendingFrameCount_.store(0, std::memory_order_relaxed);
                 }
                 
                 // 请求 IDR 关键帧
@@ -2169,6 +2185,7 @@ int VideoDecoder::SyncProcessInput(int64_t timeoutUs) {
         }
         frame = std::move(pendingFrameQueue_.front());
         pendingFrameQueue_.pop();
+        pendingFrameCount_.store(pendingFrameQueue_.size(), std::memory_order_relaxed);
     }
     PresentationTargetGuard presentationTarget(
         render_, frame.presentationTarget);
